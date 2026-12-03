@@ -81,7 +81,11 @@ final class TemplateLocator {
         $parts = array_map(static fn($p) => trim((string) $p), $parts);
         $parts = array_values(array_filter($parts, static fn($p) => $p !== ''));
 
-        $ext = ($channel === 'email' && $name === 'html') ? 'html' : 'txt';
+        $ext = match (true) {
+            $channel === 'email' && $name === 'html' => 'html',
+            $channel === 'whatsapp' && $name === 'template' => 'json',
+            default => 'txt',
+        };
         $localePart = ($locale !== null) ? $locale . DS : '';
 
         return implode(DS, $parts) . DS . $channel . DS . $localePart . $name . '.' . $ext;

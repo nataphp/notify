@@ -16,18 +16,24 @@ use Notify\Core\NonRetryableChannelException;
 use Notify\Core\RecipientAddress;
 use Notify\Core\RecipientAddressResolverInterface;
 use Notify\Core\RecipientPolicy;
+use Notify\Core\ChannelInterface;
 use Notify\Core\RetryableChannelException;
+use Notify\Core\SendReceipt;
+use Notify\Core\SilentHours;
 use Notify\Core\TemplateRenderer;
 use Notify\Service\Channel\EmailChannel;
 use Notify\Service\Channel\PushChannel;
 use Notify\Service\Channel\SmsChannel;
+use Notify\Service\Channel\WhatsAppChannel;
 
 /**
- * Delivery worker that processes queued email/push/sms deliveries from the ledger.
+ * Delivery worker that processes queued email/push/sms/whatsapp deliveries from the ledger.
  *
  * The bus queues retryable failures and forced-queue operations into `Notify.NotificationDeliveries`.
- * This worker claims queued rows, renders the channel payload, attempts delivery, and updates
- * the ledger row with backoff, attempts, and final status.
+ * This worker first releases or cancels the held rows of fallback chains (FallbackReleaser),
+ * then claims queued rows, skips the expired ones, renders the channel payload, asks the
+ * recipient gate again, attempts delivery, and updates the ledger row with backoff, attempts,
+ * final status and what the provider said (SendReceipt: provider, billed units, cost).
  *
  * @example
  * $worker = new Worker(new DefinitionRegistry(), new TemplateLoader(TemplateLocator::default()));
@@ -37,19 +43,25 @@ final class Worker {
     private const MAX_ATTEMPTS = 5;
     private const STUCK_PROCESSING_MINUTES = 10;
 
-    private readonly EmailChannel $email;
-    private readonly PushChannel $push;
-    private readonly SmsChannel $sms;
+    /** @var array<string,ChannelInterface> */
+    private array $channels;
 
+    /**
+     * @param array<string,ChannelInterface> $channels Channels by name, replacing the default ones (tests).
+     */
     public function __construct(
         private readonly DefinitionRegistry $definitions,
         private readonly TemplateLoader $templates,
         private readonly TemplateRenderer $renderer = new TemplateRenderer(),
         private readonly ?RecipientAddressResolverInterface $recipientResolver = null,
+        array $channels = [],
     ) {
-        $this->email = new EmailChannel();
-        $this->push = new PushChannel();
-        $this->sms = new SmsChannel();
+        $this->channels = $channels + [
+            'email' => new EmailChannel(),
+            'push' => new PushChannel(),
+            'sms' => new SmsChannel(),
+            'whatsapp' => new WhatsAppChannel(),
+        ];
     }
 
     /**
@@ -57,11 +69,12 @@ final class Worker {
      *
      * @param int $limit Max rows to pick per run.
      * @param bool $dryRun When true, do not persist DB changes or call external providers.
+     * @param DateTimeImmutable|null $now Now (default: the current time; fixed in tests).
      * @return array{picked:int,sent:int,retry:int,failed:int,skipped:int} Summary stats for the run.
      */
-    public function run(int $limit = 50, bool $dryRun = false): array {
+    public function run(int $limit = 50, bool $dryRun = false, ?DateTimeImmutable $now = null): array {
         $Deliveries = TableRegistry::get('Notify.NotificationDeliveries');
-        $now = new DateTimeImmutable('now');
+        $now = $now ?? new DateTimeImmutable('now');
 
         if (!$dryRun) {
             // Crash recovery: re-queue rows that were claimed but appear stuck.
@@ -76,6 +89,8 @@ final class Worker {
                     'claimed_at <' => $now->modify('-' . self::STUCK_PROCESSING_MINUTES . ' minutes')->format('Y-m-d H:i:s'),
                 ]
             );
+            // Fallback chains: release or cancel what waits on a delivery that decided.
+            (new FallbackReleaser())->run($now);
         }
 
         $stats = ['picked' => 0, 'sent' => 0, 'retry' => 0, 'failed' => 0, 'skipped' => 0];
@@ -128,7 +143,34 @@ final class Worker {
                 continue;
             }
 
-            if (!in_array($channel, ['email', 'push', 'sms'], true)) {
+            if (!empty($opts['expires_at']) && new DateTimeImmutable((string) $opts['expires_at']) <= $now) {
+                $stats['skipped']++;
+                if (!$dryRun) {
+                    $item->status = 'skipped';
+                    $item->reason = 'expired';
+                    $item->processed_at = $now->format('Y-m-d H:i:s');
+                    $item->claimed_at = null;
+                    $Deliveries->save($item);
+                }
+                continue;
+            }
+
+            // A send's own silent hours hold also when it is sent (a row queued
+            // or released before the window, picked up inside it).
+            $quietUntil = is_array($opts['silent_hours'] ?? null) ? SilentHours::nextAllowedAt($opts['silent_hours'], $now) : null;
+            if ($quietUntil !== null) {
+                $stats['skipped']++;
+                if (!$dryRun) {
+                    $item->status = 'queued';
+                    $item->reason = 'silent_hours';
+                    $item->available_at = $quietUntil->format('Y-m-d H:i:s');
+                    $item->claimed_at = null;
+                    $Deliveries->save($item);
+                }
+                continue;
+            }
+
+            if (!isset($this->channels[$channel]) || $channel === 'in_app') {
                 $stats['skipped']++;
                 if (!$dryRun) {
                     $item->status = 'skipped';
@@ -166,7 +208,7 @@ final class Worker {
 
                 // Re-check the opt-out: the recipient may have turned this channel
                 // off while the row was sitting in the queue.
-                if (!RecipientPolicy::allows($to, $def, $channel)) {
+                if (!RecipientPolicy::allows($to, $def, $channel, $vars)) {
                     $stats['skipped']++;
                     $item->status = 'skipped';
                     $item->reason = 'user_opted_out';
@@ -176,40 +218,37 @@ final class Worker {
                     continue;
                 }
 
-                if ($channel === 'email') {
-                    $transportId = $this->email->sendNow($to, $payload, $def, [
-                        'definition_key' => $key,
-                        'vars' => $vars,
-                        'from' => $opts['from'] ?? null,
-                        'reply_to' => $opts['reply_to'] ?? null,
-                        'sender' => $opts['sender'] ?? null,
-                        'cc' => $opts['cc'] ?? null,
-                        'bcc' => $opts['bcc'] ?? null,
-                        'headers' => (array) ($opts['headers'] ?? []),
-                    ]);
-                } elseif ($channel === 'sms') {
-                    $transportId = $this->sms->sendNow($to, $payload, $def, [
-                        'definition_key' => $key,
-                        'vars' => $vars,
-                        'sms_sender' => $opts['sms_sender'] ?? null,
-                    ]);
-                } else {
-                    $transportId = $this->push->sendNow($to, $payload, $def, [
-                        'definition_key' => $key,
-                        'vars' => $vars,
-                        // Replay the values resolved when the row was queued, so a
-                        // later config change cannot alter an in-flight delivery —
-                        // and so a per-client app name survives the wait.
-                        'ttl' => $opts['ttl'] ?? null,
-                        'app_name' => $opts['app_name'] ?? null,
-                    ]);
-                }
+                $result = $this->channels[$channel]->sendNow($to, $payload, $def, [
+                    'definition_key' => $key,
+                    'vars' => $vars,
+                    'delivery_id' => (int) $item->id,
+                    'from' => $opts['from'] ?? null,
+                    'reply_to' => $opts['reply_to'] ?? null,
+                    'sender' => $opts['sender'] ?? null,
+                    'cc' => $opts['cc'] ?? null,
+                    'bcc' => $opts['bcc'] ?? null,
+                    'headers' => (array) ($opts['headers'] ?? []),
+                    'sms_sender' => $opts['sms_sender'] ?? null,
+                    // Replay the values resolved when the row was queued, so a
+                    // later config change cannot alter an in-flight delivery —
+                    // and so a per-client app name survives the wait.
+                    'ttl' => $opts['ttl'] ?? null,
+                    'app_name' => $opts['app_name'] ?? null,
+                ]);
 
+                $receipt = SendReceipt::columns($result);
+                if ($receipt['_awaits']) {
+                    // A fallback chain waits for this confirmation (FallbackReleaser).
+                    $item->delivery_opts = ['awaits_confirmation' => true] + $opts;
+                }
+                unset($receipt['_awaits']);
+                foreach ($receipt as $column => $value) {
+                    $item->{$column} = $value;
+                }
                 $item->status = 'sent';
                 $item->reason = null;
                 $item->sent_at = $now->format('Y-m-d H:i:s');
                 $item->processed_at = $now->format('Y-m-d H:i:s');
-                $item->transport_id = $transportId !== null ? (string) $transportId : null;
                 $item->rendered = $payload;
                 $item->last_error = null;
                 $item->claimed_at = null;

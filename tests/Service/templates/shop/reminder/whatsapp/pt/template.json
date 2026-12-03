@@ -1,0 +1,4 @@
+{"name": "lembrete_vespera", "language": "pt_PT", "category": "utility",
+ "body": ["{{ shop }}", "{{ when }}"],
+ "url_buttons": {"1": "{{ code }}"},
+ "quick_replies": {"0": "{{ buttons.confirm }}", "2": "{{ buttons.missing }}"}}

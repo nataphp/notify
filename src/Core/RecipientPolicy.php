@@ -19,7 +19,8 @@ use Throwable;
  * So it asks, via two optional hooks:
  *
  * - `Notify.recipientGate` — may this notification reach this recipient on this
- *   channel at all? Used for per-user opt-outs.
+ *   channel at all? Used for per-user opt-outs, and checked again when a queued
+ *   row is sent (it receives the notification's variables as a fourth argument).
  * - `Notify.recipientSilentHours` — does this recipient have their own quiet
  *   window? Used for per-user "do not disturb".
  *
@@ -39,16 +40,17 @@ final class RecipientPolicy {
      * @param RecipientAddress $to Resolved recipient.
      * @param NotificationDefinition $definition Definition being sent.
      * @param string $channel Channel about to be used.
+     * @param array<string,mixed> $vars The notification's variables (a gate may check that what it is about still holds).
      * @return bool False only when the app explicitly says no.
      */
-    public static function allows(RecipientAddress $to, NotificationDefinition $definition, string $channel): bool {
+    public static function allows(RecipientAddress $to, NotificationDefinition $definition, string $channel, array $vars = []): bool {
         $gate = Configure::read('Notify.recipientGate');
         if (!is_callable($gate)) {
             return true;
         }
 
         try {
-            return $gate($to, $definition, $channel) !== false;
+            return $gate($to, $definition, $channel, $vars) !== false;
         } catch (Throwable) {
             // Fail open — a broken preference lookup must not drop notifications.
             return true;

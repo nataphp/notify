@@ -37,8 +37,9 @@ interface ChannelInterface {
      * @param array<string,mixed> $context Extra context (definition key, vars, etc.)
      * @throws RetryableChannelException
      * @throws NonRetryableChannelException
-     * @return string|null Opaque transport ID for tracing (e.g. SMTP message ID), or null if unavailable.
+     * @return string|SendReceipt|null Opaque transport ID for tracing (e.g. SMTP message ID), a SendReceipt
+     *   when the channel knows more (provider, billed units, cost, a confirmation to come), or null if unavailable.
      */
-    public function sendNow(RecipientAddress $to, array $payload, NotificationDefinition $definition, array $context): ?string;
+    public function sendNow(RecipientAddress $to, array $payload, NotificationDefinition $definition, array $context): string|SendReceipt|null;
 }
 

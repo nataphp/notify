@@ -125,7 +125,36 @@ final class Repository {
         if ($request->smsSender !== null) {
             $options['sms_sender'] = $request->smsSender;
         }
+        if ($request->expiresAt !== null) {
+            $options['expires_at'] = $request->expiresAt->format(DATE_ATOM);
+        }
+        if (is_array($request->silentHours)) {
+            // Replayed when a held fallback is released later in the day.
+            $options['silent_hours'] = $request->silentHours;
+        }
+        if ($request->fallback !== []) {
+            $options['fallback_wait_minutes'] = $request->fallbackWaitMinutes;
+            if ($request->releaseBy !== null) {
+                $options['release_by'] = $request->releaseBy->format(DATE_ATOM);
+            }
+        }
         return $options;
+    }
+
+    /**
+     * The ledger columns that come from the request itself: the app's tenant,
+     * context and reference.
+     *
+     * @param NotificationRequest $request The originating request.
+     * @return array<string,mixed> Columns.
+     */
+    public function requestColumns(NotificationRequest $request): array {
+        return [
+            'scope_id' => $request->scopeId,
+            'context_model' => $request->contextModel,
+            'context_id' => $request->contextId,
+            'reference' => $request->reference,
+        ];
     }
 
     /**
@@ -138,7 +167,8 @@ final class Repository {
      * @param DateTimeImmutable|null $availableAt When the worker may pick it up; null means immediately.
      * @param string $reason Why it was queued (e.g. 'silent_hours', 'retryable_error').
      * @param string|null $lastError Underlying error message, when queueing follows a failure.
-     * @return void
+     * @param array<string,mixed> $columns Other columns (e.g. status 'held' and fallback_of for a fallback).
+     * @return object|null The row, or null when it could not be written.
      */
     public function enqueueDeliveryLedger(
         string $requestId,
@@ -147,12 +177,13 @@ final class Repository {
         string $channel,
         ?DateTimeImmutable $availableAt,
         string $reason,
-        ?string $lastError = null
-    ): void {
+        ?string $lastError = null,
+        array $columns = []
+    ): ?object {
         $recipientModel = (string) ($request->recipient->source() ?? '');
         $recipientId = (int) ($request->recipient->id ?? 0);
 
-        $this->createDelivery([
+        return $this->createDelivery($columns + $this->requestColumns($request) + [
             'request_id' => $requestId !== '' ? $requestId : Text::uuid(),
             'recipient_model' => $recipientModel,
             'recipient_id' => $recipientId,
@@ -207,7 +238,7 @@ final class Repository {
                 'recipient_id' => $recipientId,
                 'dedupe_key' => $dedupeKey,
                 'channel !=' => 'in_app',
-                'status IN' => ['queued', 'processing'],
+                'status IN' => ['queued', 'processing', 'held'],
             ])
             ->limit(1)
             ->count();

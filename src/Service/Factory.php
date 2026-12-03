@@ -12,6 +12,7 @@ use Notify\Service\Channel\EmailChannel;
 use Notify\Service\Channel\InAppChannel;
 use Notify\Service\Channel\PushChannel;
 use Notify\Service\Channel\SmsChannel;
+use Notify\Service\Channel\WhatsAppChannel;
 
 /**
  * Simple service factory for constructing the Notify bus and notifier.
@@ -53,6 +54,7 @@ final class Factory {
         $bus->registerChannel(new EmailChannel());
         $bus->registerChannel(new PushChannel());
         $bus->registerChannel(new SmsChannel());
+        $bus->registerChannel(new WhatsAppChannel());
 
         return self::$bus = $bus;
     }

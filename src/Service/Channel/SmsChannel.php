@@ -14,6 +14,7 @@ use Notify\Core\NonRetryableChannelException;
 use Notify\Core\NotificationDefinition;
 use Notify\Core\RecipientAddress;
 use Notify\Core\RetryableChannelException;
+use Notify\Core\SendReceipt;
 use Notify\Sms\GatewayRegistry;
 use Notify\Sms\SmsGatewayInterface;
 use Notify\Sms\SmsMessage;
@@ -32,7 +33,7 @@ use Throwable;
  * - sms_sender: sender ID for this send (default `Notify.sms.sender`)
  *
  * Configuration (`Notify.sms`):
- * - gateway: the adapter name (log, twilio, vonage, infobip, smsonline, http…); empty = off
+ * - gateway: the adapter name (log, twilio, vonage, infobip, smsonline, budgetsms, http…); empty = off
  * - sender: default sender ID (up to 11 letters and digits, or a number)
  * - maxSegments: longest message allowed, in segments (default 3)
  * - gateways.{name}: each adapter's settings
@@ -76,7 +77,7 @@ final class SmsChannel implements ChannelInterface {
      * @throws NonRetryableChannelException When the configuration, the phone or the text make sending impossible.
      * @throws RetryableChannelException When the gateway may accept it later.
      */
-    public function sendNow(RecipientAddress $to, array $payload, NotificationDefinition $definition, array $context): ?string {
+    public function sendNow(RecipientAddress $to, array $payload, NotificationDefinition $definition, array $context): SendReceipt {
         $phone = trim((string)($to->phone ?? ''));
         if ($phone === '') {
             throw new NonRetryableChannelException('Missing recipient phone.', 'sms', 'missing_recipient');
@@ -101,9 +102,13 @@ final class SmsChannel implements ChannelInterface {
         }
 
         $gateway = $this->gateway ??= GatewayRegistry::fromConfig();
-        $message = new SmsMessage($phone, $text, $sender, $definition->key);
+        // The ledger row as the reference: a delivery report URL can carry it ("notify-{id}").
+        $reference = !empty($context['delivery_id']) ? 'notify-' . (int)$context['delivery_id'] : $definition->key;
+        $message = new SmsMessage($phone, $text, $sender, $reference);
         try {
-            return $gateway->send($message)->messageId;
+            $sent = $gateway->send($message);
+
+            return new SendReceipt($sent->messageId, $gateway->name(), max(1, (int)$sent->parts), null, 0, (bool)Configure::read('Notify.sms.confirmsDelivery'));
         } catch (NonRetryableChannelException|RetryableChannelException $exception) {
             throw $exception;
         } catch (Throwable $exception) {

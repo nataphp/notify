@@ -109,6 +109,53 @@ final class ChannelPayloadRenderer {
     }
 
     /**
+     * Render a WhatsApp template message from `whatsapp/{locale}/template.json`:
+     *
+     *     {"name": "appointment_reminder", "language": "pt_PT", "category": "utility",
+     *      "body": ["{{ shop }}", "{{ when }}"],
+     *      "url_buttons": {"0": "{{ code }}"},
+     *      "quick_replies": {"0": "{{ buttons.confirm }}", "1": "{{ buttons.cancel }}"}}
+     *
+     * Every string is rendered with the variables (no HTML escaping). A quick
+     * reply or URL button that renders empty is left out.
+     *
+     * @param string $definitionKey Definition.
+     * @param array<string,mixed> $vars Variables.
+     * @param string|null $locale Locale.
+     * @return array<string,mixed>|null Payload, or null without a template (or an invalid one).
+     */
+    public function renderWhatsApp(string $definitionKey, array $vars, ?string $locale = null): ?array {
+        $json = $this->templates->load($definitionKey, 'whatsapp', 'template', $locale);
+        if ($json === null) {
+            return null;
+        }
+        $template = json_decode($json, true);
+        if (!is_array($template) || empty($template['name'])) {
+            return null;
+        }
+        $render = fn($value) => trim($this->renderer->render((string) $value, $vars, false));
+        $buttons = function ($list) use ($render): array {
+            $rendered = [];
+            foreach ((array) $list as $index => $value) {
+                $text = $render($value);
+                if ($text !== '') {
+                    $rendered[(int) $index] = $text;
+                }
+            }
+            return $rendered;
+        };
+
+        return [
+            'name' => (string) $template['name'],
+            'language' => (string) ($template['language'] ?? ''),
+            'category' => (string) ($template['category'] ?? 'utility'),
+            'body' => array_map($render, array_values((array) ($template['body'] ?? []))),
+            'url_buttons' => $buttons($template['url_buttons'] ?? []),
+            'quick_replies' => $buttons($template['quick_replies'] ?? []),
+        ];
+    }
+
+    /**
      * @param array<string,mixed> $vars
      * @return array<string,mixed>|null
      */
@@ -121,6 +168,9 @@ final class ChannelPayloadRenderer {
         }
         if ($channel === 'sms') {
             return $this->renderSms($definitionKey, $vars, $locale);
+        }
+        if ($channel === 'whatsapp') {
+            return $this->renderWhatsApp($definitionKey, $vars, $locale);
         }
         return null;
     }

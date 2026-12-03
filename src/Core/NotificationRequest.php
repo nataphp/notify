@@ -8,6 +8,7 @@
  */
 namespace Notify\Core;
 
+use DateTimeImmutable;
 use Nata\Email\Address;
 use Nata\Email\AddressCollection;
 use Nata\ORM\Entity;
@@ -45,6 +46,16 @@ final class NotificationRequest {
      *   template renders no title. Null defers to `Notify.push.appName`.
      * @param array<string,string> $headers Extra email headers (e.g. List-Unsubscribe); email only.
      * @param string|null $smsSender SMS sender ID for this send; null defers to `Notify.sms.sender`. sms only.
+     * @param int|null $scopeId The app's tenant (e.g. an establishment), stored on the rows for its use and cost.
+     * @param string|null $contextModel What the message is about (e.g. "Appointments").
+     * @param int|null $contextId Its id.
+     * @param string|null $reference The app's own reference, stored and indexed (e.g. the one in signed button payloads).
+     * @param array<int,string> $fallback Channels that form a fallback chain, in order: each is held until the one
+     *   before it fails, is skipped, or is not confirmed within the wait (see Notify\Service\FallbackReleaser).
+     * @param int|null $fallbackAfter A delivery id (of another request) the first fallback channel waits for.
+     * @param int $fallbackWaitMinutes How long a sent delivery that awaits confirmation holds the next one.
+     * @param DateTimeImmutable|null $releaseBy A held delivery is released by then at the latest.
+     * @param DateTimeImmutable|null $expiresAt Not sent after this (skipped as expired).
      */
     public function __construct(
         public readonly string $definitionKey,
@@ -67,5 +78,14 @@ final class NotificationRequest {
         public readonly ?string $appName = null,
         public readonly array $headers = [],
         public readonly ?string $smsSender = null,
+        public readonly ?int $scopeId = null,
+        public readonly ?string $contextModel = null,
+        public readonly ?int $contextId = null,
+        public readonly ?string $reference = null,
+        public readonly array $fallback = [],
+        public readonly ?int $fallbackAfter = null,
+        public readonly int $fallbackWaitMinutes = 30,
+        public readonly ?DateTimeImmutable $releaseBy = null,
+        public readonly ?DateTimeImmutable $expiresAt = null,
     ) {}
 }

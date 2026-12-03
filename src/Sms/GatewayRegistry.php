@@ -10,6 +10,7 @@ namespace Notify\Sms;
 
 use Nata\Core\Configure;
 use Notify\Core\NonRetryableChannelException;
+use Notify\Sms\Gateway\BudgetSmsGateway;
 use Notify\Sms\Gateway\GenericHttpGateway;
 use Notify\Sms\Gateway\InfobipGateway;
 use Notify\Sms\Gateway\LogGateway;
@@ -25,7 +26,7 @@ use Notify\Sms\Http\HttpTransportInterface;
  * `Notify.sms.gateways.{name}`. An entry there may also carry a `className`
  * (any SmsGatewayInterface, built with `new $className($config, $http)`), so an
  * app adds a provider without touching the plugin; register() does the same
- * from code. Built in: log, twilio, vonage, infobip, smsonline and http (the
+ * from code. Built in: log, twilio, vonage, infobip, smsonline, budgetsms and http (the
  * configurable GenericHttpGateway).
  *
  * @example
@@ -45,6 +46,7 @@ final class GatewayRegistry {
         'vonage' => VonageGateway::class,
         'infobip' => InfobipGateway::class,
         'smsonline' => SmsOnlineGateway::class,
+        'budgetsms' => BudgetSmsGateway::class,
         'http' => GenericHttpGateway::class,
     ];
 

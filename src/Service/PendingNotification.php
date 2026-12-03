@@ -8,6 +8,8 @@
  */
 namespace Notify\Service;
 
+use DateTimeImmutable;
+use DateTimeInterface;
 use InvalidArgumentException;
 use Nata\Email\Address;
 use Nata\Email\AddressCollection;
@@ -66,6 +68,16 @@ final class PendingNotification {
     /** @var array<string,string> */
     private array $headers = [];
     private ?string $smsSender = null;
+    private ?int $scopeId = null;
+    private ?string $contextModel = null;
+    private ?int $contextId = null;
+    private ?string $reference = null;
+    /** @var array<int,string> */
+    private array $fallback = [];
+    private ?int $fallbackAfter = null;
+    private int $fallbackWaitMinutes = 30;
+    private ?DateTimeImmutable $releaseBy = null;
+    private ?DateTimeImmutable $expiresAt = null;
 
     public function __construct(
         private readonly Bus $bus,
@@ -289,6 +301,83 @@ final class PendingNotification {
     }
 
     /**
+     * The app's tenant of this send (e.g. an establishment): stored on the
+     * ledger rows, so the app can count each tenant's use and cost.
+     *
+     * @param int $scopeId Tenant id.
+     * @return self
+     */
+    public function scope(int $scopeId): self {
+        $this->scopeId = $scopeId;
+        return $this;
+    }
+
+    /**
+     * What this notification is about (e.g. an appointment), stored on the rows.
+     *
+     * @param string $model Model name (e.g. "Appointments").
+     * @param int $id Its id.
+     * @return self
+     */
+    public function context(string $model, int $id): self {
+        $this->contextModel = $model;
+        $this->contextId = $id;
+        return $this;
+    }
+
+    /**
+     * The app's own reference, stored and indexed on the rows (e.g. the one
+     * carried by signed WhatsApp button payloads, to find the message again).
+     *
+     * @param string $reference Up to 64 ASCII characters.
+     * @return self
+     */
+    public function reference(string $reference): self {
+        $this->reference = $reference;
+        return $this;
+    }
+
+    /**
+     * A fallback chain: the given channels go one after the other, each only
+     * when the one before it did not reach the recipient.
+     *
+     * Each channel of the chain is written as a `held` row pointing at the
+     * previous one (`fallback_of`); the worker releases it when the previous
+     * one failed or was skipped, when it is still waiting after its retry, when
+     * it was sent but its delivery (for a provider that confirms deliveries,
+     * like WhatsApp) was not confirmed within `$waitMinutes`, or at
+     * `$releaseBy` at the latest; and cancels it when the previous one was
+     * delivered (Notify\Service\FallbackReleaser). Channels of the send that
+     * are not in the chain go as usual.
+     *
+     * @param array<int,string> $channels The chain, in order (e.g. ['whatsapp', 'sms']).
+     * @param int|null $after A delivery id the first channel of the chain waits for (e.g. the push of another send).
+     * @param int $waitMinutes How long a sent, unconfirmed delivery holds the next one.
+     * @param \DateTimeInterface|null $releaseBy Release a held channel by then at the latest.
+     * @return self
+     */
+    public function fallback(array $channels, ?int $after = null, int $waitMinutes = 30, ?DateTimeInterface $releaseBy = null): self {
+        $this->fallback = array_values(array_map('strtolower', $channels));
+        $this->fallbackAfter = $after;
+        $this->fallbackWaitMinutes = max(0, $waitMinutes);
+        $this->releaseBy = $releaseBy !== null ? DateTimeImmutable::createFromInterface($releaseBy) : null;
+        return $this;
+    }
+
+    /**
+     * Never send after this moment: a row still waiting then (queued, held or
+     * retrying) is skipped as expired, e.g. the reminder of an appointment
+     * that has started.
+     *
+     * @param \DateTimeInterface $expiresAt Moment.
+     * @return self
+     */
+    public function expiresAt(DateTimeInterface $expiresAt): self {
+        $this->expiresAt = DateTimeImmutable::createFromInterface($expiresAt);
+        return $this;
+    }
+
+    /**
      * Send immediately when possible (best-effort).
      *
      * @return array<string,array{status:string,reason:?string}>
@@ -350,6 +439,15 @@ final class PendingNotification {
             $this->appName,
             $this->headers,
             $this->smsSender,
+            $this->scopeId,
+            $this->contextModel,
+            $this->contextId,
+            $this->reference,
+            $this->fallback,
+            $this->fallbackAfter,
+            $this->fallbackWaitMinutes,
+            $this->releaseBy,
+            $this->expiresAt,
         );
     }
 

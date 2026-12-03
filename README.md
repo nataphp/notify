@@ -215,6 +215,84 @@ The `sms` channel sends through one gateway adapter (`Notify\Sms\SmsGatewayInter
 
 The recipient's phone is `RecipientAddress::$phone`, in E.164 (`+351912345678`): return it from your resolver. A per-send sender: `->smsSender('Shop')` (most gateways only accept registered sender IDs). Adapters throw `RetryableChannelException` for what may work later (no answer, 408, 429, 5xx, throttling) and `NonRetryableChannelException` for what never will; the channel itself refuses, without calling the gateway, a missing or non-E.164 phone, an empty or too long text and an invalid sender. A custom adapter implements `SmsGatewayInterface` (extend `AbstractHttpGateway` for HTTP ones) and is created with `new $className($config, $http)`; `GatewayRegistry::register('acme', AcmeGateway::class)` does the same from code. Text with characters outside GSM-7 (ã, ç, á, emoji) goes as UCS-2: 70 characters per message, 67 per segment (`SmsText::segments()`).
 
+### WhatsApp (optional, `whatsapp` channel)
+
+WhatsApp template messages through Meta's Cloud API, with no intermediary, as a channel of the dispatcher like email or SMS. Nothing in it knows the app: it takes numbers, template names and parameters.
+
+```php
+'whatsapp' => [
+    'provider' => env('WHATSAPP_PROVIDER', 'off'),        // meta | fake | off
+    'allowedRecipients' => [],                             // E.164; with it (or restrictRecipients), only these numbers receive
+    'restrictRecipients' => true,                          // an empty list then sends nothing (development, test numbers)
+    'providers' => [
+        'meta' => ['token' => env('WHATSAPP_TOKEN'), 'phoneNumberId' => env('WHATSAPP_PHONE_NUMBER_ID'), 'wabaId' => env('WHATSAPP_WABA_ID'),
+            'appSecret' => env('WHATSAPP_APP_SECRET'), 'verifyToken' => env('WHATSAPP_WEBHOOK_VERIFY_TOKEN'), 'graphVersion' => env('WHATSAPP_GRAPH_VERSION')],
+        'fake' => ['logFile' => LOGS . 'whatsapp.log'],
+    ],
+    'estimatedCostMills' => ['utility' => 20, 'service' => 0], // by Meta's pricing category, for the ledger's cost_mills
+],
+```
+
+The template of an event is `{event}/whatsapp/{locale}/template.json` (or without the locale folder). Every string is rendered with the variables; an empty button is left out:
+
+```json
+{"name": "appointment_reminder", "language": "pt_PT", "category": "utility",
+ "body": ["{{ shop }}", "{{ when }}"],
+ "url_buttons": {"0": "{{ code }}"},
+ "quick_replies": {"0": "{{ buttons.confirm }}", "1": "{{ buttons.cancel }}"}}
+```
+
+The `WhatsAppChannel` answers with a `SendReceipt` that awaits confirmation: the provider's webhook says later whether the message was delivered or read. Read the webhooks with the provider and apply the states to the ledger:
+
+```php
+$provider = ProviderRegistry::fromConfig();
+$batch = $provider->parseWebhook($rawBody, $request->getHeaderLine('X-Hub-Signature-256')); // InvalidSignatureException otherwise
+foreach ($batch->events as $event) {
+    (new DeliveryUpdates())->apply($event, 'whatsapp'); // never goes back; read implies delivered; failed keeps the reason
+}
+foreach ($batch->messages as $message) {
+    $row = (new InboundLog())->record($message); // metadata only, once per message (null when seen before)
+    // $message->buttonPayload, $message->contextMessageId; $message->text() for a text, never serialized
+}
+$challenge = $provider->verifyChallenge($_GET); // the GET check of the webhook URL
+```
+
+- The states are normalized (`Notify\Messaging\DeliveryStatus`). `supersedes()` says whether a later webhook may replace the current state: nothing undoes a delivery. The errors are normalized too (`DeliveryError`): Meta's 131026 is `not_on_channel`, 131030 is `recipient_not_allowed`, 131047 is `window_closed`, and so on.
+- The token, the app secret and phone numbers never appear in an exception message (`Notify\Messaging\Redactor`).
+- `FakeProvider` sends nothing. It keeps an outbox (`FakeProvider::sent()`), fails on demand (`FakeProvider::fail($number, $reason)`), and builds signed webhooks in Meta's format (`statusWebhook()`, `inboundWebhook()`, `buttonWebhook()`) for the app's tests.
+- Free text replies inside the 24 h window are sent with `$provider->sendText($to, $text, $replyTo)`.
+- A webhook should answer at once: `InboundLog::record($message, 'whatsapp', $provider->name(), null, $pending)` leaves a message pending with what the app needs to answer later (never the text); `claimPending()` (safe with several workers) and `done()` close it, emptying that data.
+- Templates: `MetaTemplates::definition()` builds the body of one template (name, language, category, body with its example values, footer, quick replies, a URL button) and `(new MetaTemplates($metaSettings))->create($definition)` submits it for review; `all()` lists the account's templates and their status (permission `whatsapp_business_management`).
+
+### Fallback chains (optional)
+
+Some channels should go only when the one before did not reach the recipient: for example, a reminder by push, then WhatsApp, then SMS.
+
+```php
+$report = Factory::notifier()->using('appointment.reminder')->to($person)->channels(['email', 'push'])->queue();
+Factory::notifier()->using('appointment.reminder')->to($appointment)
+    ->channels(['whatsapp', 'sms'])
+    ->fallback(['whatsapp', 'sms'], $report['push']['id'] ?? null, 30, $startsAt->modify('-2 hours'))
+    ->scope($shopId)->context('Appointments', $appointment->id)->reference($ref)
+    ->silentHours('20:00', '09:00', 'Europe/Lisbon')
+    ->expiresAt($startsAt)
+    ->queue();
+```
+
+Each channel of the chain is written as a `held` row pointing at the one before it (`fallback_of`). The worker (`FallbackReleaser`) handles held rows like this:
+
+- **Cancelled**, with the rest of the chain: the one before was delivered or read, or was sent by a channel that does not confirm deliveries (email, web push).
+- **Released**:
+  - the one before failed or was skipped;
+  - it is still waiting after its retry;
+  - it was sent by a channel that confirms deliveries (WhatsApp) and no confirmation came within the wait;
+  - at `releaseBy` at the latest.
+- **Skipped as expired**: a row is never sent after `expiresAt`.
+
+The send's own silent hours apply when a row is released and again when it is sent. The recipient gate (`Notify.recipientGate`, which also receives the notification's variables) is asked when the rows are queued and again when each one is sent. A refused row is skipped, and the next channel goes. The delivery report gives the ledger id of each channel (`['push' => ['status' => 'queued', 'reason' => 'queued', 'id' => 42]]`), so a chain can wait for another send.
+
+The ledger keeps what each app needs to count use and cost by tenant: `scope_id`, `context_model`/`context_id`, `reference`, `provider`, `units` (SMS segments), `pricing_category`, `cost_mills` and `delivered_at`. An SMS gateway's delivery report becomes a `DeliveryEvent` applied with `DeliveryUpdates::applyTo()`; the SMS channel gives the gateway the reference `notify-{id}`, for a per-message report URL. Upgrading from 1.1: `config/schema/updates/2026-11-27_messaging.sql`.
+
 ### Silent Hours (optional)
 
 Inside the configured window, email and push are **deferred, not dropped**: they
