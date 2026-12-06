@@ -941,8 +941,9 @@ include APP . '../Plugin/Notify/Config/routes.inc.php';
 
 All endpoints are under `/notify/`. Authentication is the host app's responsibility — guard these routes with your existing auth middleware or controller hooks.
 
-**CSRF is enforced by the plugin.** The controller loads Nata's `Csrf` component, so
-every `POST` must carry the token as the `X-CSRF-Token` header (or a `_csrfToken`
+**CSRF is enforced by the plugin.** The app's `CsrfProtection` middleware checks
+these requests; if the app has not added it, or skipped `/notify/`, the controller
+checks them itself (with the default cookie, `csrfToken`). Every `POST` must carry the token as the `X-CSRF-Token` header (or a `_csrfToken`
 field). The bundled pieces already do it: the dropdown sets `hx-headers` for its
 buttons, and `push-subscribe.js` sends the button's `data-csrf-token` or, failing
 that, the `csrfToken` cookie. If you build your own bell or push button, send the

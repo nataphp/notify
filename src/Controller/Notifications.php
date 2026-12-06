@@ -11,6 +11,7 @@ namespace Notify\Controller;
 use DateTimeImmutable;
 use Nata\Controller\Controller;
 use Nata\Core\Configure;
+use Nata\Http\Middleware\CsrfProtection;
 use Nata\ORM\TableRegistry;
 use Notify\Core\RecipientIdentity;
 use Throwable;
@@ -29,20 +30,6 @@ use Throwable;
 class Notifications extends Controller {
 
 /**
- * Controller initialization hook.
- *
- * Configures the view layout based on `Configure::read('Notify.layout')`.
- *
- * @return void
- */
-    public function initialize() {
-        parent::initialize();
-
-        $layout = Configure::read('Notify.layout');
-        $this->viewBuilder()->layout($layout !== null ? $layout : false);
-    }
-
-/**
  * Controller hook.
  *
  * Authentication/authorization is the host application's responsibility, but
@@ -52,10 +39,9 @@ class Notifications extends Controller {
  * Without this, a malicious page could attach its own push endpoint to the
  * victim's account and receive their notifications.
  *
- * Csrf is loaded here and not in initialize(): Nata never calls a
- * controller's initialize(), and components are only started after the
- * `Controller.startup` event, which is where Csrf validates. beforeFilter()
- * runs on `Controller.initialize`, just before that event.
+ * The app's CsrfProtection middleware checks these requests before the
+ * controller runs. Without it (or if the app skipped this route), the check
+ * runs here, with the default options.
  *
  * Clients send the token as the `X-CSRF-Token` header (the dropdown sets it
  * through `hx-headers`; push-subscribe.js reads it from `data-csrf-token` or
@@ -64,15 +50,16 @@ class Notifications extends Controller {
  * @return void
  */
     public function beforeFilter() {
-        if (!isset($this->Csrf)) {
-            $this->loadComponent('Csrf');
+        if (($this->request->params[CsrfProtection::STATUS_PARAM] ?? null) !== 'checked') {
+            unset($this->request->params[CsrfProtection::STATUS_PARAM]);
+            (new CsrfProtection())->protect($this->request, $this->response);
         }
         parent::beforeFilter();
         $this->set('notify_push_vapid_public', Configure::read('Notify.push.vapidPublicKey'));
     }
 
 /**
- * Expose the CSRF token to the dropdown template (minted by Csrf on startup).
+ * Expose the CSRF token to the dropdown template (set by the CSRF check).
  *
  * @return void
  */
@@ -116,7 +103,7 @@ class Notifications extends Controller {
  * - `push_enabled`: whether the recipient already has a stored push subscription
  */
     public function dropdown() {
-        $this->viewBuilder()->layout(false);
+        $this->viewBuilder()->layout(Configure::read('Notify.layout') ?? false);
         $identity = $this->resolveRecipientIdentity();
         if (!$identity) {
             $this->respondUnauthenticated();

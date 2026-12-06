@@ -40,7 +40,7 @@
 
   /**
    * CSRF token for the subscribe request: the button's `data-csrf-token`, else
-   * the `csrfToken` cookie set by the Csrf component (not HttpOnly).
+   * the `csrfToken` cookie set by the CsrfProtection middleware (not HttpOnly).
    *
    * @param {HTMLElement} btn Clicked element.
    * @returns {string}
